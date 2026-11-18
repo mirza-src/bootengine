@@ -169,12 +169,62 @@ done
 
 # Here we load a second time so that any user-supplied configuration extensions are present at boot
 systemd-confext --root=/sysroot refresh
-# Then for the first time we can also apply system extensions so that the final system has them at boot
-# (done here until we have an upstream systemd unit doing it).
-if [ $(readlink -f /sysroot/etc/systemd/system/systemd-sysext.service 2>/dev/null) != "/dev/null" ]; then
-  if ! systemd-sysext --root=/sysroot merge ; then
-    echo "ERROR: systemd-sysext failed to set up extensions in initrd, continuing boot" >&2
+# System extensions are not merged here but by systemd-sysext.service after switch-root.
+# The merged /usr takes its SELinux label from the top layer, a directory systemd-sysext
+# creates on a private tmpfs. systemd-sysext labels it like /usr, but only when a policy
+# is loaded. Merged here it stays tmpfs_t for good (tmpfs ignores stored xattrs once the
+# policy loads, and that tmpfs is unreachable after the merge), and confined domains
+# cannot search /usr. Units in sysexts hook in with Upholds=, which takes effect on the
+# daemon-reload systemd-sysext triggers.
+
+# Everything on the root filesystem was created above or in initrd-setup-root while no
+# SELinux policy was loaded, so it carries no label. Label it here, before switch-root,
+# so no process in the real root ever sees it unlabelled; a restorecon unit there would
+# race with everything started before it. /usr is labelled at image build time and
+# Ignition labels what it writes. Keyed on /var being unlabelled instead of first boot,
+# so machines updated from a release without labels are covered as well.
+selinux_label_sysroot() {
+  local config=/sysroot/etc/selinux/config
+  local selinuxtype filecontexts
+  [ -f "${config}" ] || return 0
+  grep -qs '^SELINUX=disabled' "${config}" && return 0
+  selinuxtype=$(sed -n 's/^SELINUXTYPE=//p' "${config}")
+  filecontexts="/sysroot/etc/selinux/${selinuxtype}/contexts/files/file_contexts"
+  if [ ! -f "${filecontexts}" ]; then
+    echo "ERROR: SELinux file contexts ${filecontexts} not found, root filesystem stays unlabelled" >&2
+    return 0
   fi
-fi
-# Once the planned sysext/confext .services units are there we can remove the two calls above and
-# order them to start after initrd-setup-root-after-ignition.service (sysext after confext)
+  if usrbin attr -S -q -g selinux /sysroot/var >/dev/null 2>&1; then
+    # Already labelled. Only label what this initrd recreates on every boot: the OEM and
+    # extension symlinks replaced above and the confext overlay's workdir, which the
+    # kernel recreates on each mount. Passed by name for the same overlay reasons as below.
+    usrbin find /sysroot/.systemd-etc-workdir /sysroot/etc/extensions /sysroot/etc/flatcar/sysext \
+        /sysroot/etc/flatcar/oem-sysext -print0 2>/dev/null |
+      setfiles -s -0 -r /sysroot "${filecontexts}" ||
+      echo "ERROR: labelling files recreated in the initrd failed, continuing boot" >&2
+    return 0
+  fi
+  echo "Labelling the root filesystem for SELinux" >&2
+  # setfiles does not cross mount points, which keeps it off /sysroot/usr and /sysroot/oem.
+  # /sysroot/etc is the confext overlay and is labelled through it: its lower layer is
+  # labelled at build time, so only upper-layer files change and nothing gets copied up.
+  # /sysroot/etc/.systemd-confext is a read-only bind mount of that same overlay (same
+  # device, so not a mount point to setfiles) showing systemd's tmpfs metadata.
+  # On the overlay only directories report the overlay's device; other files report the
+  # device of the layer they live on, so the recursive run skips them as foreign mounts.
+  # They are passed by name in -s mode instead, which also turns off setfiles' inode-number
+  # bookkeeping that would skip files whose number collides with one in another layer.
+  local exclude=()
+  if [ -d /sysroot/etc/.systemd-confext ]; then
+    exclude=(-e /sysroot/etc/.systemd-confext)
+  fi
+  if ! setfiles -r /sysroot "${filecontexts}" /sysroot ; then
+    echo "ERROR: labelling the root filesystem failed, continuing boot" >&2
+  fi
+  if ! setfiles -r /sysroot "${exclude[@]}" "${filecontexts}" /sysroot/etc ||
+     ! usrbin find /sysroot/etc -path /sysroot/etc/.systemd-confext -prune -o ! -type d -print0 |
+       setfiles -s -0 -r /sysroot "${filecontexts}" ; then
+    echo "ERROR: labelling /etc failed, continuing boot" >&2
+  fi
+}
+selinux_label_sysroot
