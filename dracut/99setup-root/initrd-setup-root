@@ -159,6 +159,27 @@ if [ ! -e "/sysroot/etc/.no-dup-update" ]; then
   walksysroot /etc overlaycleanup
 fi
 
+# SELinux: "semodule" on the node rebuilds the policy from the writable store in
+# /var/lib/selinux and writes it to /etc/selinux/<type>, where it shadows the vendor
+# policy shipped in /usr. After an update with a new vendor policy that build is stale
+# and must not be loaded: the new /usr may carry types it does not know. Drop it here,
+# while /sysroot/etc is still only the upper layer, so the new vendor policy loads;
+# flatcar-selinux-store.service then rebuilds with the local modules and loads that.
+selinux_drop_stale_policy() {
+  local selinuxtype stamp vendor
+  selinuxtype=$(sed -n 's/^SELINUXTYPE=//p' /sysroot/etc/selinux/config 2>/dev/null || true)
+  [ -n "${selinuxtype}" ] || selinuxtype=$(sed -n 's/^SELINUXTYPE=//p' /sysroot/usr/share/flatcar/etc/selinux/config 2>/dev/null || true)
+  [ -n "${selinuxtype}" ] || return 0
+  stamp="/sysroot/var/lib/selinux/${selinuxtype}/flatcar-vendor-policy.sha256"
+  vendor="/sysroot/usr/lib/selinux/policy/${selinuxtype}/active/policy.kern"
+  [ -d "/sysroot/etc/selinux/${selinuxtype}" ] && [ -f "${stamp}" ] && [ -f "${vendor}" ] || return 0
+  if [ "$(usrbin sha256sum < "${vendor}" | cut -d ' ' -f 1)" != "$(cat "${stamp}")" ]; then
+    echo "Vendor SELinux policy changed, dropping the local policy build in /etc/selinux/${selinuxtype}"
+    rm -rf "/sysroot/etc/selinux/${selinuxtype}"
+  fi
+}
+selinux_drop_stale_policy
+
 # Set up overlay mount for /etc (done here until we have an upstream systemd unit doing it)
 # This is done early here so that Ignition and the Flatcar extension fetching and A/B setup can use /etc
 mkdir -p /sysroot/var/lib/extensions.mutable/
